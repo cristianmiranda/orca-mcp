@@ -60,6 +60,7 @@ import {
   b64url,
   pkceOk,
   tokenMatches as tokenMatchesCore,
+  authenticateRequest,
   extractBearer,
   injectSenderArgv,
   buildTerminalSendArgv,
@@ -938,6 +939,9 @@ const PUBLIC_ORIGIN = (process.env.ORCA_BRIDGE_PUBLIC_ORIGIN || '').replace(/\/$
 // Allowed post-authorize redirect prefixes (open-redirect protection).
 const REDIRECT_ALLOW = (process.env.ORCA_BRIDGE_REDIRECT_ALLOW || 'https://hyperagent.com/')
   .split(',').map((s) => s.trim()).filter(Boolean);
+// ORCA_BRIDGE_MASTER_TOKEN_MCP=0: the master token only works on the /authorize
+// form, so every MCP client needs an OAuth token (and whatever guards /authorize).
+const MASTER_TOKEN_ON_MCP = process.env.ORCA_BRIDGE_MASTER_TOKEN_MCP !== '0';
 
 // --- OAuth 2.0 (PKCE) state -------------------------------------------------
 // Bridge is its own authorization server + resource server. A human enters the
@@ -3860,64 +3864,15 @@ function tokenMatches(candidate) {
  * See docs/design.md#auth-order-for-protected-paths.
  */
 function authenticate(req) {
-  pruneSessions();
-  const rawPath = req.url || '/';
-  const bearer = extractBearer(req);
-  let authKind = '';
-  if (bearer) {
-    if (tokenMatches(bearer)) authKind = 'bearer-master';
-    else if (issuedTokens.has(bearer)) authKind = 'bearer-oauth';
-  }
-  let pathOut = null;
-  if (authKind) {
-    pathOut = rawPath;
-  } else {
-    const m = rawPath.match(/^\/t\/([^/]+)(\/.*)?$/);
-    if (m && tokenMatches(decodeURIComponent(m[1]))) {
-      authKind = 'path-token';
-      pathOut = m[2] || '/';
-    }
-  }
-  const sid = sessionIdFrom(req);
-  let sessionRec = null;
-  if (!authKind && sid) {
-    sessionRec = touchSession(sid);
-    if (sessionRec) {
-      authKind = 'session';
-      pathOut = rawPath.replace(/^\/t\/[^/]+/, '') || '/';
-      // path-token prefix already stripped only in branch above; for session-only
-      // the URL is normally /mcp without /t/.
-      if (rawPath.startsWith('/t/')) {
-        // session alone must not unlock arbitrary /t/<wrong>/ — keep raw if no path auth
-        pathOut = rawPath;
-      } else {
-        pathOut = rawPath;
-      }
-    }
-  } else if (authKind && sid) {
-    sessionRec = touchSession(sid);
-  }
-  if (!authKind || pathOut == null) return null;
-
-  const clientKey = deriveClientKey({
-    authKind,
-    bearer: authKind === 'bearer-oauth' ? bearer : '',
-    sessionId: sid,
-    sessionClientKey: sessionRec?.clientKey || null,
+  return authenticateRequest(req, {
+    token: TOKEN,
+    issuedTokens,
+    deriveClientKey,
+    sessionIdFrom,
+    touchSession,
+    pruneSessions,
+    masterOnMcp: MASTER_TOKEN_ON_MCP,
   });
-  // Persist identity on the MCP session so SSE / sid-only requests keep the same sender.
-  if (sid && sessionRec) {
-    sessionRec.clientKey = clientKey;
-    sessionRec.authKind = authKind || sessionRec.authKind;
-  }
-
-  return {
-    path: pathOut,
-    sessionId: sid,
-    authKind,
-    clientKey,
-    bearer: authKind === 'bearer-oauth' ? bearer : '',
-  };
 }
 
 function wantsEventStream(req) {
@@ -4031,6 +3986,10 @@ function sendJson(res, status, obj, extraHeaders = {}) {
 
 // --- OAuth endpoints (open: they are the auth mechanism) --------------------
 // See docs/design.md#path-inserted-well-known-rfc-8414--9728.
+function htmlEscape(v) {
+  return String(v).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+}
+
 async function handleOAuth(req, res, cleanPath, origin) {
   // Discovery: authorization server metadata (RFC 8414).
   // Prefix match: RFC 8414/9728 allow path-inserted well-known
@@ -4086,18 +4045,19 @@ async function handleOAuth(req, res, cleanPath, origin) {
         return sendJson(res, 400, { error: 'invalid redirect_uri', allowed_prefixes: REDIRECT_ALLOW });
       }
       const hidden = ['client_id', 'redirect_uri', 'state', 'code_challenge', 'code_challenge_method', 'scope', 'response_type']
-        .map((k) => `<input type="hidden" name="${k}" value="${(q.get(k) || '').replace(/"/g, '&quot;')}">`).join('');
+        .map((k) => `<input type="hidden" name="${k}" value="${htmlEscape(q.get(k) || '')}">`).join('');
+      const client = htmlEscape(new URL(redirectUri).host);
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       return res.end(`<!doctype html><meta charset="utf-8"><title>orca-bridge · authorize</title>
 <style>body{font:15px/1.5 system-ui;max-width:420px;margin:12vh auto;padding:0 20px}
 h1{font-size:19px}input[type=password]{width:100%;padding:10px;font-size:15px;box-sizing:border-box}
 button{margin-top:14px;padding:10px 18px;font-size:15px;cursor:pointer}small{color:#666}</style>
-<h1>orca-bridge → Hyperagent</h1>
-<p>Paste the bridge master token to grant Hyperagent access.</p>
+<h1>orca-bridge → ${client}</h1>
+<p>Paste the bridge master token to grant <b>${client}</b> access to this Orca.</p>
 <form method="POST" action="/authorize">${hidden}
 <input type="password" name="master_token" placeholder="ORCA_BRIDGE_TOKEN" autofocus>
 <button type="submit">Authorize</button></form>
-<p><small>The token is not stored in Hyperagent settings — only here, once.</small></p>`);
+<p><small>The token is not stored by ${client} — only typed here, once.</small></p>`);
     }
     if (req.method === 'POST') {
       const form = new URLSearchParams(await readBody(req));
