@@ -211,6 +211,7 @@ import {
   isUnknownFlagRejection,
   coordinatorWorktreeSelector,
   hintNeedsRepoList,
+  coordinatorTabCommand,
 } from './lib/orca-placement.mjs';
 import {
   ASK_BOT_POLL_MS,
@@ -221,6 +222,8 @@ import {
   askIdFromSendResult,
   findBotReplies,
   botAskResult,
+  terminalGone,
+  findAskChat,
 } from './lib/bot-ask.mjs';
 
 const execFile = promisify(execFileCb);
@@ -1574,6 +1577,7 @@ async function resolveSenderTerminalUnshared({ force = false, create = true } = 
       'terminal', 'create',
       '--worktree', worktreeSel,
       '--title', clientTitle,
+      '--command', coordinatorTabCommand(clientTitle),
       '--json',
     ],
     { timeoutMs: 60_000, injectSender: false },
@@ -2833,7 +2837,7 @@ async function awaitDispatch(args = {}) {
   };
 }
 
-/** Asks this process sent (askId → when, which chat) and requestId → askId. */
+/** Asks this process sent (askId → when, which chat, which tab asked) and requestId → askId. */
 const botAsks = new Map();
 const botAskIdsByRequest = new Map();
 const BOT_ASKS_REMEMBERED = 256;
@@ -2872,7 +2876,11 @@ async function askBot(args = {}) {
     });
     const policy = CLI_POLICY.evaluate(argv);
     if (!policy.ok) return policy.rejection;
-    const sent = await withClientOrchLock(clientKey, () => runDetachedFromCancel(() => runJson(argv)));
+    let asker = null;
+    const sent = await withClientOrchLock(clientKey, () => runDetachedFromCancel(async () => {
+      asker = (await resolveSenderTerminal().catch(() => null))?.handle || null;
+      return runJson(argv);
+    }));
     const receipt = sent.envelope?.result;
     askId = askIdFromSendResult(receipt);
     if (sent.ok === false || !askId) {
@@ -2884,15 +2892,16 @@ async function askBot(args = {}) {
         ...(receipt ? { receipt } : {}),
       };
     }
-    rememberBounded(botAsks, askId, { askedAt, chatId });
+    rememberBounded(botAsks, askId, { askedAt, chatId, asker });
     if (memoKey) rememberBounded(botAskIdsByRequest, memoKey, askId);
   }
 
   const started = Date.now();
-  const ask = botAsks.get(askId) || { askedAt: null, chatId };
+  const ask = botAsks.get(askId) || { askedAt: null, chatId, asker: null };
   const chatHandle = ask.chatId ? `orca_session_id:${ask.chatId}` : null;
   let replies = { answers: [], question: null };
   let inboxError = null;
+  let lostChat;
   for (;;) {
     const inbox = await runJson(['orchestration', 'inbox', '--limit', String(ASK_BOT_INBOX_LIMIT), '--full', '--json']);
     if (currentRequestSignal()?.aborted) throw requestCancelledError();
@@ -2903,11 +2912,19 @@ async function askBot(args = {}) {
       replies = findBotReplies(inbox.envelope?.result?.messages, { askId, chatHandle, askedAt: ask.askedAt });
       if (replies.answers.length || replies.question) break;
     }
+    if (ask.asker) {
+      const shown = await runJson(['terminal', 'show', '--terminal', ask.asker, '--json'], { timeoutMs: 15_000, injectSender: false });
+      if (terminalGone(shown)) {
+        const chats = await runJson(['bot', 'chats', '--bot', bot, '--all', '--json'], { timeoutMs: 15_000, injectSender: false });
+        lostChat = findAskChat(chats.envelope?.result?.chats, { askerHandle: ask.asker, chatId: ask.chatId });
+        break;
+      }
+    }
     const left = started + waitMs - Date.now();
     if (left <= 0) break;
     await sleep(Math.min(ASK_BOT_POLL_MS, left));
   }
-  const result = botAskResult({ bot, askId, chatId: ask.chatId, requestId, replies, waitedMs: Date.now() - started });
+  const result = botAskResult({ bot, askId, chatId: ask.chatId, requestId, replies, waitedMs: Date.now() - started, lostChat });
   return inboxError ? { ...result, inbox_error: inboxError } : result;
 }
 
