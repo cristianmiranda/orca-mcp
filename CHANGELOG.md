@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **Status file for a status bar** (`ORCA_BRIDGE_STATUS_FILE`, default `~/.orca-bridge/status.json` in HTTP mode, off on stdio). A `0600` JSON the bridge keeps current: each OAuth client with the host its login went back to (`chatgpt.com`, `claude.ai`, `grok.com`…), its last call and call count; the last 20 `ask_bot` questions and where each stands; the last 20 wrong master tokens typed on `/authorize`, with the client host and Cloudflare's `cf-connecting-ip`. It holds no tokens. A wrong master token is now also logged.
+
 ### Fixed
 
 - **`ask_bot` no longer waits forever when its mailbox tab is gone.** If the coordinator tab the question was sent from is closed, the bot's answer cannot be delivered, and `ask_bot` kept returning `waiting`. It now checks that tab while it waits and returns `status: "undelivered"` with the start of what the bot last said (from `bot chats`) and the chat to ask again in.

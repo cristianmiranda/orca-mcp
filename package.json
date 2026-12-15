@@ -77,6 +77,7 @@
     "lib/tool-result.mjs",
     "lib/test-env.mjs",
     "lib/bot-ask.mjs",
+    "lib/status-board.mjs",
     "scripts/",
     "docs/",
     "COORDINATOR.md",

@@ -203,6 +203,7 @@ import {
 } from './lib/await-lifecycle.mjs';
 import { hardenIsolatedWorktree, inferExpectedGitdir } from './lib/worktree-acl.mjs';
 import { toolCallPayload, isFailedToolResult } from './lib/tool-result.mjs';
+import { createStatusBoard, statusBoardPath } from './lib/status-board.mjs';
 import {
   AGENT_SURFACE_ARGS,
   worktreeCreateAgentHandle,
@@ -483,6 +484,9 @@ const SENDER_PIN_STORE = path.join(os.homedir(), '.orca-bridge-sender-pins.json'
 // Override dir with ORCA_BRIDGE_AUDIT_DIR; default ~/.orca-bridge/audit.ndjson
 const AUDIT_DIR = (process.env.ORCA_BRIDGE_AUDIT_DIR || '').trim()
   || path.join(os.homedir(), '.orca-bridge');
+const STATUS_BOARD_PATH = statusBoardPath({ stdio: STDIO_MODE, auditDir: AUDIT_DIR });
+const statusBoard = STATUS_BOARD_PATH ? createStatusBoard({ filePath: STATUS_BOARD_PATH, version: VERSION }) : null;
+process.on('exit', () => statusBoard?.flush());
 // Allow `orca-mcp --version` / `-V` without requiring auth (install smoke checks).
 if (process.argv.includes('--version') || process.argv.includes('-V')) {
   process.stdout.write(`${VERSION}\n`);
@@ -2925,6 +2929,7 @@ async function askBot(args = {}) {
     await sleep(Math.min(ASK_BOT_POLL_MS, left));
   }
   const result = botAskResult({ bot, askId, chatId: ask.chatId, requestId, replies, waitedMs: Date.now() - started, lostChat });
+  statusBoard?.askUpdated({ askId, bot, client: clientKey, status: result.status });
   return inboxError ? { ...result, inbox_error: inboxError } : result;
 }
 
@@ -3816,6 +3821,7 @@ async function handleRpc(msg, { sessionId } = {}) {
           ? String(result.error?.code || result.code || result.stage || result.mode || 'ok:false')
           : null;
         log(`tool ${toolName} action=${action} ${failedCode ? `FAILED ${failedCode}` : 'ok'} ${durationMs}ms`);
+        statusBoard?.clientSeen(currentClientKey(), action);
         try {
           auditLog.appendEvent({
             tool: toolName || 'orca',
@@ -3838,6 +3844,7 @@ async function handleRpc(msg, { sessionId } = {}) {
       } catch (e) {
         const durationMs = Date.now() - started;
         log(`tool ${toolName} action=${action} ERROR ${e.message}`);
+        statusBoard?.clientSeen(currentClientKey(), action);
         try {
           auditLog.appendEvent({
             tool: toolName || 'orca',
@@ -4003,6 +4010,10 @@ function sendJson(res, status, obj, extraHeaders = {}) {
 
 // --- OAuth endpoints (open: they are the auth mechanism) --------------------
 // See docs/design.md#path-inserted-well-known-rfc-8414--9728.
+function urlHost(v) {
+  try { return new URL(String(v)).host || null; } catch { return null; }
+}
+
 function htmlEscape(v) {
   return String(v).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 }
@@ -4063,7 +4074,7 @@ async function handleOAuth(req, res, cleanPath, origin) {
       }
       const hidden = ['client_id', 'redirect_uri', 'state', 'code_challenge', 'code_challenge_method', 'scope', 'response_type']
         .map((k) => `<input type="hidden" name="${k}" value="${htmlEscape(q.get(k) || '')}">`).join('');
-      const client = htmlEscape(new URL(redirectUri).host);
+      const client = htmlEscape(urlHost(redirectUri));
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       return res.end(`<!doctype html><meta charset="utf-8"><title>orca-bridge · authorize</title>
 <style>body{font:15px/1.5 system-ui;max-width:420px;margin:12vh auto;padding:0 20px}
@@ -4079,6 +4090,8 @@ button{margin-top:14px;padding:10px 18px;font-size:15px;cursor:pointer}small{col
     if (req.method === 'POST') {
       const form = new URLSearchParams(await readBody(req));
       if (!tokenMatches(form.get('master_token') || '')) {
+        log('oauth: wrong master token on /authorize');
+        statusBoard?.authFailed({ host: urlHost(form.get('redirect_uri')), ip: req.headers['cf-connecting-ip'] || null });
         res.writeHead(401, { 'content-type': 'text/html; charset=utf-8' });
         return res.end('<meta charset="utf-8"><p>Invalid token. <a href="javascript:history.back()">Back</a></p>');
       }
@@ -4122,6 +4135,7 @@ button{margin-top:14px;padding:10px 18px;font-size:15px;cursor:pointer}small{col
     const accessToken = 'obt_' + b64url(randomBytes(32));
     issuedTokens.add(accessToken);
     persistTokens();
+    statusBoard?.clientNamed(deriveClientKey({ authKind: 'bearer-oauth', bearer: accessToken }), urlHost(entry.redirectUri));
     log('oauth: access token issued');
     return sendJson(res, 200, { access_token: accessToken, token_type: 'Bearer', scope: 'orca' },
       { 'cache-control': 'no-store' });
