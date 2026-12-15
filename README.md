@@ -410,7 +410,8 @@ Ownership is enforced: a foreign handle fails with `handle_not_owned`.
 | `ORCA_BRIDGE_STDIO_MAX_ACTIVE` | stdio | Max tool calls running at once (default `8`, 1–64) |
 | `ORCA_BRIDGE_STDIO_MAX_QUEUED` | stdio | Max tool calls waiting; more are rejected as busy (default `64`, 0–1024) |
 | `ORCA_BRIDGE_PUBLIC_ORIGIN` | HTTP | Public origin for OAuth URLs (Funnel / proxy host) |
-| `ORCA_BRIDGE_REDIRECT_ALLOW` | HTTP | Comma-separated allowed `redirect_uri` prefixes |
+| `ORCA_BRIDGE_REDIRECT_ALLOW` | HTTP | Comma-separated allowed `redirect_uri` prefixes (ChatGPT: `https://chatgpt.com/`, Claude.ai: `https://claude.ai/`, Grok: `https://grok.com/`) |
+| `ORCA_BRIDGE_MASTER_TOKEN_MCP` | HTTP | `0` limits the master token to the `/authorize` form: no `Bearer <master>`, no `/t/<master>/` path. Every client then needs an OAuth token, so whatever guards `/authorize` (for example Cloudflare Access) guards the bridge. Default: allowed |
 | `PORT` | HTTP | Listen port (default `8787`; `--port` wins) |
 | `HINDSIGHT_URL` | HTTP | Hindsight proxy target (default `http://127.0.0.1:8888`) |
 
