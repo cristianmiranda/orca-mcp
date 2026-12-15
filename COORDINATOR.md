@@ -73,6 +73,7 @@ The bridge **appends** a `worker_done` contract itself. Still spell out in the b
 - skills get, status, worktree show/list
 - terminal list/read/close/send for YOUR keep-list handles only (shell: one `--text … --enter`; TUI compose box: that plus a following empty `--enter`; `--interrupt` to break a stuck TUI; no `--submit`)
 - worker-show / worker-read on escalation
+- bot list/chats/asks and bot item list/show; orchestration send --to bot:<name> --type question|handoff (--chat <id|new> or --item <n>, --subject, --body/--body-file); prefer action=ask_bot to wait for the answer
 
 Not allowed:
 

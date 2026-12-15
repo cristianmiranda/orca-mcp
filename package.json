@@ -76,6 +76,7 @@
     "lib/orca-placement.mjs",
     "lib/tool-result.mjs",
     "lib/test-env.mjs",
+    "lib/bot-ask.mjs",
     "scripts/",
     "docs/",
     "COORDINATOR.md",
