@@ -295,7 +295,8 @@ The bridge exposes a single MCP tool, `orca`, selected by `action`:
 | `dispatch` | `dispatch` | Create or reuse a worktree, start a worker agent, attach the `worker_done` contract |
 | `await` | `dispatch` | Long-poll the inbox (≤ 45 s); an empty result or timeout means call again, not failure |
 | `release` | `dispatch` | Settle a worker (refuses coordinator handles and mismatched dispatch/handle pairs) |
-| `cli` | per argv | Guarded Orca CLI: read-only forms are `status`, `orchestration reply` and owned `terminal close` are `dispatch`, everything else is `admin` |
+| `ask_bot` | `dispatch` | Ask an Orca bot a question and wait (≤ 45 s) for its answer; see [Orca bots](#orca-bots) |
+| `cli` | per argv | Guarded Orca CLI: read-only forms (including `bot list/chats/asks`, `bot item list/show`) are `status`; `orchestration reply`, owned `terminal close` and bot mail (`orchestration send --to bot:<name>`) are `dispatch`; everything else is `admin` |
 
 ### Capability toolsets
 
@@ -307,6 +308,24 @@ node server.mjs --port 8787 --read-only       # observer: same as ORCA_BRIDGE_TO
 ```
 
 Settings are applied in this order: `--read-only` → `ORCA_BRIDGE_TOOLSETS` → default (all tiers). `ORCA_BRIDGE_CLI_ADMIN=1` adds `admin` unless `--read-only` is set. Separately, `action=cli` only accepts the exact argv forms on an allowlist (`ORCA_BRIDGE_CLI_HARDENING`, on by default); the `admin` tier unlocks the admin forms. A disabled tier returns a structured `toolset_denied` error that names the tier and how to enable it. The mapping is in [`lib/toolsets.mjs`](./lib/toolsets.mjs).
+
+### Orca bots
+
+`ask_bot` mails a question to one of your Orca bots and waits for the answer. The answer text is the first field of the result (`text`), so a voice client can read it aloud:
+
+```jsonc
+{ "action": "ask_bot", "bot": "Orky", "message": "Health check: reply with pong.", "chat": "new", "requestId": "hc-1" }
+// → { "text": "pong", "status": "answered", "bot": "Orky", "askId": "msg_…", "answers": [ … ] }
+```
+
+- `chat`: a chat id from `bot chats`, or `new` to start a chat titled from `subject`. Without it the question lands in the bot's Home Chat.
+- `status: "waiting"`: no answer within `waitMs` (≤ 45 s, or `ORCA_BRIDGE_AWAIT_MAX_MS`). This is a checkpoint, not an error. Call again with `askId`; nothing is sent again.
+- `status: "question"`: the bot asks you something. Answer with `cli` → `orchestration reply --id <question.id> --body …`, then call `ask_bot` with `askId`.
+- `requestId`: your own retry key. A retry with the same key returns the same `askId` and never mails the bot twice. The bridge passes it to Orca as `--retry-request`, so this also holds after a bridge restart.
+
+The bot answers by mail to the bridge's coordinator terminal. The bridge reads that terminal's inbox without consuming it, so the answer also stays visible to `await`/`check`. Through `cli`, the read-only forms `bot list`, `bot chats`, `bot asks`, `bot item list` and `bot item show` are `status` tier. `orchestration send --to bot:<name> --type question|handoff` with `--chat <id|new>` or `--item <n>`, `--subject` and `--body`/`--body-file` is `dispatch` tier. Bots run as the owner, so their names, chats and items are not per-client ownership targets, and bot output is not redacted per client.
+
+When the MCP host itself runs inside an Orca agent session (for example Claude Code in an Orca pane), the bridge removes that session's identity (`ORCA_AGENT_SESSION_ID`, `ORCA_TERMINAL_HANDLE`, …) from the environment of its `orca` calls. Orca would otherwise refuse the bridge's own `--from`.
 
 
 <!-- BEGIN GENERATED: coordinator-discipline -->

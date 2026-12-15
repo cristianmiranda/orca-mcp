@@ -73,6 +73,7 @@ import {
 import {
   createCliPolicy,
   resolveCliPolicyConfig,
+  isBotCliForm,
 } from './lib/cli-policy.mjs';
 import { createToolsetGate } from './lib/toolsets.mjs';
 import {
@@ -84,7 +85,7 @@ import {
   waitSettledWithin,
 } from './lib/redelivery.mjs';
 import { withFileLock } from './lib/file-lock.mjs';
-import { resolveOrcaBinary, buildChildPath } from './lib/host-paths.mjs';
+import { resolveOrcaBinary, buildChildPath, orcaChildEnv } from './lib/host-paths.mjs';
 import { resolveAwaitWindow, resolveMaxOutputChars } from './lib/limits.mjs';
 import {
   resolveBridgeStoreSigner,
@@ -210,6 +211,16 @@ import {
   coordinatorWorktreeSelector,
   hintNeedsRepoList,
 } from './lib/orca-placement.mjs';
+import {
+  ASK_BOT_POLL_MS,
+  ASK_BOT_INBOX_LIMIT,
+  normalizeBotName,
+  botAskRetryRequestId,
+  buildBotQuestionArgv,
+  askIdFromSendResult,
+  findBotReplies,
+  botAskResult,
+} from './lib/bot-ask.mjs';
 
 const execFile = promisify(execFileCb);
 
@@ -250,9 +261,10 @@ const AWAIT_WINDOW = resolveAwaitWindow(process.env, {
   builtinDefaultMs: CHECK_WAIT_DEFAULT_MS,
   builtinMaxMs: CHECK_WAIT_MAX_MS,
 });
-const ORCA_CHILD_ENV = process.platform === 'darwin'
-  ? { ...process.env, PATH: buildChildPath({ orcaCommand: ORCA_BINARY.command }) }
-  : undefined; // undefined = inherit process.env (previous behaviour)
+const ORCA_CHILD_ENV = orcaChildEnv(
+  process.env,
+  process.platform === 'darwin' ? { PATH: buildChildPath({ orcaCommand: ORCA_BINARY.command }) } : {},
+);
 // Headless bridge has no ORCA_TERMINAL_HANDLE. Orca ≤1.4.173 requires an explicit
 // sender terminal (--from / check --terminal) for orchestration mutations.
 // Prefer a per-client durable coordinator tab (pin-by-handle); optional env pin.
@@ -2817,6 +2829,83 @@ async function awaitDispatch(args = {}) {
   };
 }
 
+/** Asks this process sent (askId → when, which chat) and requestId → askId. */
+const botAsks = new Map();
+const botAskIdsByRequest = new Map();
+const BOT_ASKS_REMEMBERED = 256;
+
+function rememberBounded(map, key, value) {
+  map.set(key, value);
+  if (map.size > BOT_ASKS_REMEMBERED) map.delete(map.keys().next().value);
+}
+
+async function askBot(args = {}) {
+  try {
+    await ensureRuntimeReady();
+  } catch (e) {
+    return runtimeGuardRejection(e);
+  }
+  const bot = normalizeBotName(args.bot);
+  if (!bot) throw new Error('ask_bot requires bot (a name from `bot list`)');
+  const waitMs = Math.min(Math.max(Number(args.waitMs ?? AWAIT_WINDOW.defaultMs) || 0, 0), AWAIT_WINDOW.maxMs);
+  const clientKey = currentClientKey();
+  const requestId = String(args.requestId ?? '').trim() || null;
+  const memoKey = requestId ? `${clientKey}\0${bot.toLowerCase()}\0${requestId}` : null;
+  let askId = String(args.askId ?? '').trim() || (memoKey && botAskIdsByRequest.get(memoKey)) || null;
+  if (askId && !/^msg_[A-Za-z0-9_-]+$/.test(askId)) throw new Error('askId must be the msg_… id ask_bot returned');
+  const chatArg = String(args.chat ?? '').trim();
+  const chatId = chatArg && chatArg !== 'new' ? chatArg : null;
+  const askedAt = new Date().toISOString().replace(/\.\d+Z$/, 'Z');
+
+  if (!askId) {
+    if (!String(args.message ?? '').trim()) throw new Error('ask_bot requires message (or askId to keep waiting)');
+    const argv = buildBotQuestionArgv({
+      bot,
+      message: args.message,
+      subject: args.subject,
+      chat: chatArg,
+      retryRequest: requestId ? botAskRetryRequestId({ clientKey, bot, requestId }) : null,
+    });
+    const policy = CLI_POLICY.evaluate(argv);
+    if (!policy.ok) return policy.rejection;
+    const sent = await withClientOrchLock(clientKey, () => runDetachedFromCancel(() => runJson(argv)));
+    const receipt = sent.envelope?.result;
+    askId = askIdFromSendResult(receipt);
+    if (sent.ok === false || !askId) {
+      return {
+        ok: false,
+        status: 'failed',
+        bot,
+        error: sent.envelope?.error || { code: 'send_failed', message: sent.error || sent.stderr || 'no message id in the send receipt' },
+        ...(receipt ? { receipt } : {}),
+      };
+    }
+    rememberBounded(botAsks, askId, { askedAt, chatId });
+    if (memoKey) rememberBounded(botAskIdsByRequest, memoKey, askId);
+  }
+
+  const started = Date.now();
+  const ask = botAsks.get(askId) || { askedAt: null, chatId };
+  const chatHandle = ask.chatId ? `orca_session_id:${ask.chatId}` : null;
+  let replies = { answers: [], question: null };
+  let inboxError = null;
+  for (;;) {
+    const inbox = await runJson(['orchestration', 'inbox', '--limit', String(ASK_BOT_INBOX_LIMIT), '--full', '--json']);
+    if (currentRequestSignal()?.aborted) throw requestCancelledError();
+    if (inbox.ok === false) {
+      inboxError = inbox.envelope?.error || inbox.error || 'inbox read failed';
+    } else {
+      inboxError = null;
+      replies = findBotReplies(inbox.envelope?.result?.messages, { askId, chatHandle, askedAt: ask.askedAt });
+      if (replies.answers.length || replies.question) break;
+    }
+    const left = started + waitMs - Date.now();
+    if (left <= 0) break;
+    await sleep(Math.min(ASK_BOT_POLL_MS, left));
+  }
+  const result = botAskResult({ bot, askId, chatId: ask.chatId, requestId, replies, waitedMs: Date.now() - started });
+  return inboxError ? { ...result, inbox_error: inboxError } : result;
+}
 
 async function releaseWorker(args = {}) {
   try {
@@ -2962,6 +3051,15 @@ const TOOLS = [
         types: { type: 'string', description: `Message types; default ${DEFAULT_WAIT_TYPES}` },
         peek: { type: 'boolean', description: 'Peek without consuming' },
         all: { type: 'boolean', description: 'For check: all messages' },
+        bot: { type: 'string', description: 'For ask_bot: bot name from `bot list` (e.g. Orky)' },
+        message: { type: 'string', description: 'For ask_bot: the question to send' },
+        chat: { type: 'string', description: 'For ask_bot: chat id from `bot chats`, or "new"; default the Home Chat' },
+        subject: { type: 'string', description: 'For ask_bot: subject line (default: first line of message)' },
+        askId: { type: 'string', description: 'For ask_bot: keep waiting on an earlier ask (no message sent)' },
+        requestId: {
+          type: 'string',
+          description: 'For ask_bot: your idempotency key; a retry with the same one never mails the bot twice',
+        },
         verbose: {
           type: 'boolean',
           description:
@@ -2991,6 +3089,7 @@ const TOOL_ALIASES = {
   coordinator: 'guide',
   check: 'check',
   orca_check: 'check',
+  ask_bot: 'ask_bot',
 };
 
 function pickArgs(args = {}) {
@@ -3000,6 +3099,8 @@ function pickArgs(args = {}) {
   if (a.dispatch_id != null && a.dispatchId == null) a.dispatchId = a.dispatch_id;
   if (a.timeout_ms != null && a.timeoutMs == null) a.timeoutMs = a.timeout_ms;
   if (a.base_branch != null && a.baseBranch == null) a.baseBranch = a.base_branch;
+  if (a.ask_id != null && a.askId == null) a.askId = a.ask_id;
+  if (a.request_id != null && a.requestId == null) a.requestId = a.request_id;
   return a;
 }
 
@@ -3060,7 +3161,7 @@ async function healthPayload({ verbose = false } = {}) {
       workerUid: workerIsolationHealth(WORKER_ISOLATION),
     },
     hindsightTarget: HINDSIGHT_URL.href,
-    actions: ['health', 'dispatch', 'await', 'release', 'guide', 'check', 'cli'],
+    actions: ['health', 'dispatch', 'await', 'release', 'guide', 'check', 'ask_bot', 'cli'],
     toolsets: TOOLSET_GATE.snapshot(),
     actionAnnotations: ACTION_ANNOTATIONS,
     audit: {
@@ -3147,13 +3248,14 @@ async function callTool(name, args = {}) {
     else if (action === 'release' || action === 'release_worker') op = 'release';
     else if (action === 'guide' || action === 'coordinator') op = 'guide';
     else if (action === 'check' || action === 'orca_check') op = 'check';
+    else if (action === 'ask_bot') op = 'ask_bot';
     else if (action === 'cli' || action === '') {
       // default: raw CLI if args present, else health (so empty call still useful)
       if (Array.isArray(a.args) && a.args.length) op = 'cli';
       else if (!action) op = 'health';
       else op = 'cli';
     } else {
-      throw new Error(`unknown action "${a.action}". Use health|dispatch|await|release|guide|check|cli`);
+      throw new Error(`unknown action "${a.action}". Use health|dispatch|await|release|guide|check|ask_bot|cli`);
     }
   }
   // Capability toolset gate (after action resolve, before orch lock).
@@ -3458,6 +3560,8 @@ async function callToolUnlocked(op, a) {
     });
   }
 
+  if (op === 'ask_bot') return askBot(a);
+
   if (op === 'check') {
     const waitMs = Math.min(Math.max(a.waitMs ?? AWAIT_WINDOW.defaultMs, 0), AWAIT_WINDOW.maxMs);
     const types = a.types != null ? String(a.types) : DEFAULT_WAIT_TYPES;
@@ -3560,7 +3664,7 @@ async function callToolUnlocked(op, a) {
     const described = describeRun(run, true);
     // NAS-248: redact foreign scrollback by RESPONSE SHAPE, not argv spelling.
     // Internal runJson (resolveSenderTerminal) is unredacted on purpose.
-    applyCliOwnershipRedaction(described, a.args);
+    if (!isBotCliForm(a.args)) applyCliOwnershipRedaction(described, a.args);
     // NAS-239 dual-route: non-question reply → also send to dispatch:<id>.
     if (
       a.args[0] === 'orchestration' &&
