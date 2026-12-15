@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- **`ask_bot` no longer waits forever when its mailbox tab is gone.** If the coordinator tab the question was sent from is closed, the bot's answer cannot be delivered, and `ask_bot` kept returning `waiting`. It now checks that tab while it waits and returns `status: "undelivered"` with the start of what the bot last said (from `bot chats`) and the chat to ask again in.
+- **Coordinator tabs look like what they are.** New ones set a title the shell cannot rewrite, print what the tab is for, and idle without a shell (`exec tail -f /dev/null`). Shell tabs had their titles replaced by the working directory and were closed as spare terminals, losing replies on their way. A stable title also lets title discovery find the tab after a bridge restart.
+
 ### Changed
 
 - **`ORCA_BRIDGE_MASTER_TOKEN_MCP=0` keeps the master token on the login form.** With it, HTTP refuses `Authorization: Bearer <master>` and the `/t/<master>/` path, so every MCP client needs an OAuth token from `/authorize`, and whatever guards that page (Cloudflare Access, for example) guards the whole bridge. Default unchanged. The HTTP server now authenticates through the same `authenticateRequest` the unit tests cover, instead of a copy of it.
