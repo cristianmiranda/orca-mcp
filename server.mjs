@@ -203,7 +203,14 @@ import {
 } from './lib/await-lifecycle.mjs';
 import { hardenIsolatedWorktree, inferExpectedGitdir } from './lib/worktree-acl.mjs';
 import { toolCallPayload, isFailedToolResult } from './lib/tool-result.mjs';
-import { createStatusBoard, statusBoardPath } from './lib/status-board.mjs';
+import {
+  createStatusBoard,
+  statusBoardPath,
+  approvalFromHeaders,
+  registrationSummary,
+  appFromClientInfo,
+  accountFromMeta,
+} from './lib/status-board.mjs';
 import {
   AGENT_SURFACE_ARGS,
   worktreeCreateAgentHandle,
@@ -2844,11 +2851,11 @@ async function awaitDispatch(args = {}) {
 /** Asks this process sent (askId → when, which chat, which tab asked) and requestId → askId. */
 const botAsks = new Map();
 const botAskIdsByRequest = new Map();
-const BOT_ASKS_REMEMBERED = 256;
+const REMEMBERED_MAX = 256;
 
 function rememberBounded(map, key, value) {
   map.set(key, value);
-  if (map.size > BOT_ASKS_REMEMBERED) map.delete(map.keys().next().value);
+  if (map.size > REMEMBERED_MAX) map.delete(map.keys().next().value);
 }
 
 async function askBot(args = {}) {
@@ -3722,6 +3729,7 @@ async function handleRpc(msg, { sessionId } = {}) {
   const isNotification = id === undefined || id === null;
   try {
     if (method === 'initialize') {
+      statusBoard?.clientDetails(currentClientKey(), { app: appFromClientInfo(params?.clientInfo) });
       const requested = params?.protocolVersion;
       // Fresh MCP session on every initialize (client may omit the old id).
       const sid = sessionId && touchSession(sessionId) ? sessionId : newSessionId();
@@ -3810,6 +3818,7 @@ async function handleRpc(msg, { sessionId } = {}) {
       return { response: rpcResult(id, read), sessionId };
     }
     if (method === 'tools/call') {
+      statusBoard?.clientDetails(currentClientKey(), { account: accountFromMeta(params?._meta) });
       const started = Date.now();
       const toolName = params?.name;
       const toolArgs = params?.arguments || {};
@@ -4010,6 +4019,9 @@ function sendJson(res, status, obj, extraHeaders = {}) {
 
 // --- OAuth endpoints (open: they are the auth mechanism) --------------------
 // See docs/design.md#path-inserted-well-known-rfc-8414--9728.
+/** What each OAuth client said when it registered, until its token is issued. */
+const clientRegistrations = new Map();
+
 function urlHost(v) {
   try { return new URL(String(v)).host || null; } catch { return null; }
 }
@@ -4054,6 +4066,7 @@ async function handleOAuth(req, res, cleanPath, origin) {
     let body = {};
     try { body = JSON.parse(await readBody(req)); } catch { /* empty body */ }
     const clientId = 'orca-bridge-' + b64url(randomBytes(9));
+    rememberBounded(clientRegistrations, clientId, registrationSummary(body));
     return sendJson(res, 201, {
       client_id: clientId,
       client_id_issued_at: Math.floor(Date.now() / 1000),
@@ -4104,6 +4117,7 @@ button{margin-top:14px;padding:10px 18px;font-size:15px;cursor:pointer}small{col
         method: form.get('code_challenge_method') || 'plain',
         redirectUri,
         clientId: form.get('client_id') || '',
+        approval: approvalFromHeaders(req.headers),
         expiresAt: Date.now() + AUTH_CODE_TTL_MS,
       });
       const back = new URL(redirectUri);
@@ -4135,7 +4149,12 @@ button{margin-top:14px;padding:10px 18px;font-size:15px;cursor:pointer}small{col
     const accessToken = 'obt_' + b64url(randomBytes(32));
     issuedTokens.add(accessToken);
     persistTokens();
-    statusBoard?.clientNamed(deriveClientKey({ authKind: 'bearer-oauth', bearer: accessToken }), urlHost(entry.redirectUri));
+    const issuedKey = deriveClientKey({ authKind: 'bearer-oauth', bearer: accessToken });
+    statusBoard?.clientNamed(issuedKey, urlHost(entry.redirectUri));
+    statusBoard?.clientDetails(issuedKey, {
+      approval: entry.approval,
+      registration: clientRegistrations.get(entry.clientId),
+    });
     log('oauth: access token issued');
     return sendJson(res, 200, { access_token: accessToken, token_type: 'Bearer', scope: 'orca' },
       { 'cache-control': 'no-store' });

@@ -4,6 +4,8 @@
 
 ### Added
 
+- **Who each client is, in the status file.** Per OAuth client: who approved its login and from where (`approval`: the `cf-access-authenticated-user-email` Cloudflare Access adds, `cf-connecting-ip`, `cf-ipcountry`, the browser's user agent), what it registered as (`registration`: `client_name`, `software_*`), its MCP `clientInfo` (`app`), and the account hints a provider puts in a tool call's `_meta` (`account`: ChatGPT's anonymous, stable `openai/subject`, locale and coarse location). Only those fields, clipped; never a token or a cookie. Providers do not send a username or email.
+
 - **Status file for a status bar** (`ORCA_BRIDGE_STATUS_FILE`, default `~/.orca-bridge/status.json` in HTTP mode, off on stdio). A `0600` JSON the bridge keeps current: each OAuth client with the host its login went back to (`chatgpt.com`, `claude.ai`, `grok.com`…), its last call and call count; the last 20 `ask_bot` questions and where each stands; the last 20 wrong master tokens typed on `/authorize`, with the client host and Cloudflare's `cf-connecting-ip`. It holds no tokens. A wrong master token is now also logged.
 
 ### Fixed
