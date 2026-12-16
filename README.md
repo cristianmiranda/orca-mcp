@@ -295,7 +295,10 @@ The bridge exposes a single MCP tool, `orca`, selected by `action`:
 | `dispatch` | `dispatch` | Create or reuse a worktree, start a worker agent, attach the `worker_done` contract |
 | `await` | `dispatch` | Long-poll the inbox (≤ 45 s); an empty result or timeout means call again, not failure |
 | `release` | `dispatch` | Settle a worker (refuses coordinator handles and mismatched dispatch/handle pairs) |
-| `ask_bot` | `dispatch` | Ask an Orca bot a question and wait (≤ 45 s) for its answer; see [Orca bots](#orca-bots) |
+| `ask_bot` | `dispatch` | Ask an Orca bot a question and wait for its answer (stdio with progress: ≤ 5 min; otherwise ≤ 45 s); see [Orca bots](#orca-bots) |
+| `news` | `dispatch` | Bot mail not shown yet: later results, questions a bot asks back, handoffs |
+| `pending` | `status` | Every bot's Needs-you items, with the open question and its options |
+| `answer_item` | `dispatch` | Send the owner's answer to the open question on a bot's item |
 | `cli` | per argv | Guarded Orca CLI: read-only forms (including `bot list/chats/asks`, `bot item list/show`) are `status`; `orchestration reply`, owned `terminal close` and bot mail (`orchestration send --to bot:<name>`) are `dispatch`; everything else is `admin` |
 
 ### Capability toolsets
@@ -319,12 +322,30 @@ Settings are applied in this order: `--read-only` → `ORCA_BRIDGE_TOOLSETS` →
 ```
 
 - `chat`: a chat id from `bot chats`, or `new` to start a chat titled from `subject`. Without it the question lands in the bot's Home Chat.
-- `status: "waiting"`: no answer within `waitMs` (≤ 45 s, or `ORCA_BRIDGE_AWAIT_MAX_MS`). This is a checkpoint, not an error. Call again with `askId`; nothing is sent again.
+- `waitMs`: how long to wait; by default as long as allowed. On stdio, a call that carries a `progressToken` may wait up to `ORCA_BRIDGE_ASK_BOT_MAX_MS` (default 5 min): the bridge sends `notifications/progress` every `ORCA_BRIDGE_PROGRESS_MS` (default 10 s), which keeps the client from timing out, and a cancel stops the wait at once. Without a progress token, with progress off (`ORCA_BRIDGE_PROGRESS_MS=0`), and always on HTTP, the cap stays at 45 s (or `ORCA_BRIDGE_AWAIT_MAX_MS`): HTTP sends no progress during a call, and tunnels and hosted clients drop a silent request after about a minute.
+- `status: "waiting"`: no answer within `waitMs`. This is a checkpoint, not an error. Call again with `askId`; nothing is sent again.
 - `status: "question"`: the bot asks you something. Answer with `cli` → `orchestration reply --id <question.id> --body …`, then call `ask_bot` with `askId`.
 - `status: "undelivered"`: the coordinator tab the question was sent from was closed, so the answer can no longer come back. `ask_bot` notices it while waiting instead of reporting `waiting` forever. The result quotes the start of what the bot last said and names the chat (`chat.id`); ask again in that chat (for example "repeat your last answer in full") to get the whole answer.
 - `requestId`: your own retry key. A retry with the same key returns the same `askId` and never mails the bot twice. The bridge passes it to Orca as `--retry-request`, so this also holds after a bridge restart.
 
 The bot answers by mail to the bridge's coordinator terminal. That tab is the client's mailbox: it keeps a fixed title, says what it is for, and runs no shell, so it is not mistaken for a spare terminal. The bridge reads that terminal's inbox without consuming it, so the answer also stays visible to `await`/`check`. Through `cli`, the read-only forms `bot list`, `bot chats`, `bot asks`, `bot item list` and `bot item show` are `status` tier. `orchestration send --to bot:<name> --type question|handoff` with `--chat <id|new>` or `--item <n>`, `--subject` and `--body`/`--body-file` is `dispatch` tier. Bots run as the owner, so their names, chats and items are not per-client ownership targets, and bot output is not redacted per client.
+
+**Later messages (`news`).** A bot can reply again to the same question with a later result, ask you something back, or hand you something. `news` returns the bot mail the client has not been shown yet, oldest first, from the last 24 hours. The result starts with `text` (each message as `Bot (chat): text`); `entries` has one item per message with `text`, `bot`, `chat` (title), `askId` (the ask it answers, if any) and `at`. What `news` and `ask_bot` return is marked as shown, so the next `news` shows only newer mail. The mark is saved only after the response reached the client (on stdio; on HTTP, when the result is returned), so mail in a lost response comes back. `ask_bot` reports the bot's first reply it has not shown yet and marks only that one. Replies that arrived after it (even in the same second) are left for `news`; the result then carries `later: <n>` and `next.action: "news"`. Marks live in `~/.orca-bridge/bot-news-shown.json` (`0600`, kept 48 hours). `news` reads the inbox like `ask_bot` and takes nothing from `await`/`check`. Mail from a session that is not one of your bots' chats (a worker, for example) is left out.
+
+```jsonc
+{ "action": "news" }
+// → { "text": "Orky (Health check): ping", "status": "news", "count": 1,
+//     "entries": [ { "text": "ping", "bot": "Orky", "chat": "Health check", "askId": "msg_…", "at": "…" } ] }
+```
+
+**Needs-you items (`pending`, `answer_item`).** `pending` reads `bot item list --bot <name> --status needs-you` for every bot in `bot list` and returns, per item, the bot, the item number, its title and the open questions with their options (the recommended one marked). `answer_item` with `bot`, `item` and `answer` mails `orchestration send --to bot:<name> --item <n> --type handoff`, from the bridge's coordinator tab, with a body that says it is the owner's answer to the open question on that item and quotes the question. It checks first that the item belongs to that bot and is waiting on a question. It returns the message id (`messageId`); with `waitMs` it also waits, like `ask_bot`, for the bot's reply. `requestId` makes a retry safe. Orca has no command to answer an item's question as the owner, so this is mail to the bot: the item's status changes only when the bot acts on it.
+
+```jsonc
+{ "action": "pending" }
+// → { "text": "BriteCore item 138, …: ¿…? Options: Lo gestiono con Plataforma (recommended), Pausar QA remota.", "status": "needs_you", "items": [ … ] }
+{ "action": "answer_item", "bot": "BriteCore", "item": 138, "answer": "Pausar QA remota", "waitMs": 20000 }
+// → { "text": "Sent your answer to BriteCore on item 138. BriteCore has not replied yet.", "status": "waiting", "messageId": "msg_…", "item": 138 }
+```
 
 When the MCP host itself runs inside an Orca agent session (for example Claude Code in an Orca pane), the bridge removes that session's identity (`ORCA_AGENT_SESSION_ID`, `ORCA_TERMINAL_HANDLE`, …) from the environment of its `orca` calls. Orca would otherwise refuse the bridge's own `--from`.
 
@@ -401,6 +422,7 @@ Ownership is enforced: a foreign handle fails with `handle_not_owned`.
 | `ORCA_BRIDGE_SENDER_TITLE` | both | Title for auto-created coordinator tabs |
 | `ORCA_BRIDGE_SENDER_SHARED` | both | `1` puts every client on the env pin (turns off multi-coordinator isolation) |
 | `ORCA_BRIDGE_AWAIT_MAX_MS` | both | Cap for `await`/`check` windows; can only shorten the built-in 45 s (min 1 s) |
+| `ORCA_BRIDGE_ASK_BOT_MAX_MS` | stdio | Cap for `ask_bot`/`answer_item` waits on calls that get progress heartbeats (default `300000`, 1 s – 1 h); other calls keep the await cap |
 | `ORCA_BRIDGE_MAX_OUTPUT_CHARS` | both | Tail of CLI output kept in results (2000–30000, default 30000) |
 | `ORCA_BRIDGE_DEBUG` | both | `0` mutes the access log (stderr in stdio, stdout in HTTP) |
 | `ORCA_BRIDGE_AUDIT_DIR` | both | Audit log directory (default `~/.orca-bridge/`) |
@@ -434,7 +456,7 @@ Worker isolation on Linux (`ORCA_BRIDGE_WORKER_*`) is opt-in and set up by the i
 
 - `~/.orca-bridge-tokens.json`: issued OAuth access tokens
 - `~/.orca-bridge-sender-pins.json`: durable per-client sender pins
-- `~/.orca-bridge/`: audit log and mailbox redelivery stash
+- `~/.orca-bridge/`: audit log, mailbox redelivery stash and the bot mail already shown by `news`
 
 The bridge writes these files without changing their owner, and at boot logs a `WARN:` for any state file it can't read or write, or that belongs to another account.
 
