@@ -84,10 +84,11 @@ import {
   createInflightConsumers,
   raceAbort,
   waitSettledWithin,
+  createShownMarks,
 } from './lib/redelivery.mjs';
 import { withFileLock } from './lib/file-lock.mjs';
 import { resolveOrcaBinary, buildChildPath, orcaChildEnv } from './lib/host-paths.mjs';
-import { resolveAwaitWindow, resolveMaxOutputChars } from './lib/limits.mjs';
+import { resolveAwaitWindow, resolveMaxOutputChars, resolveAskBotMaxMs } from './lib/limits.mjs';
 import {
   resolveBridgeStoreSigner,
   initKeychainKey,
@@ -226,12 +227,24 @@ import {
   ASK_BOT_INBOX_LIMIT,
   normalizeBotName,
   botAskRetryRequestId,
-  buildBotQuestionArgv,
+  buildBotMailArgv,
   askIdFromSendResult,
   findBotReplies,
+  pickBotReply,
   botAskResult,
   terminalGone,
   findAskChat,
+  BOT_NEWS_LOOKBACK_MS,
+  botNewsCandidates,
+  newsNeedsAllChats,
+  newsBots,
+  indexBotChats,
+  botNewsEntries,
+  botNewsResult,
+  itemQuestions,
+  needsYouEntry,
+  pendingResult,
+  itemAnswerBody,
 } from './lib/bot-ask.mjs';
 
 const execFile = promisify(execFileCb);
@@ -273,6 +286,8 @@ const AWAIT_WINDOW = resolveAwaitWindow(process.env, {
   builtinDefaultMs: CHECK_WAIT_DEFAULT_MS,
   builtinMaxMs: CHECK_WAIT_MAX_MS,
 });
+// ask_bot may wait this long where progress heartbeats keep the call alive (stdio).
+const ASK_BOT_MAX_MS = resolveAskBotMaxMs(process.env);
 const ORCA_CHILD_ENV = orcaChildEnv(
   process.env,
   process.platform === 'darwin' ? { PATH: buildChildPath({ orcaCommand: ORCA_BINARY.command }) } : {},
@@ -2858,6 +2873,17 @@ function rememberBounded(map, key, value) {
   if (map.size > REMEMBERED_MAX) map.delete(map.keys().next().value);
 }
 
+/** ask_bot's cap: long only on a stdio call that gets progress heartbeats; HTTP sends none. */
+function askBotWaitCap() {
+  return requestContext.getStore()?.progress === true ? ASK_BOT_MAX_MS : AWAIT_WINDOW.maxMs;
+}
+
+function clampAskWait(raw, fallback) {
+  const cap = askBotWaitCap();
+  const n = Number(raw ?? fallback ?? cap);
+  return Math.min(Math.max(Number.isFinite(n) ? n : cap, 0), cap);
+}
+
 async function askBot(args = {}) {
   try {
     await ensureRuntimeReady();
@@ -2866,25 +2892,34 @@ async function askBot(args = {}) {
   }
   const bot = normalizeBotName(args.bot);
   if (!bot) throw new Error('ask_bot requires bot (a name from `bot list`)');
-  const waitMs = Math.min(Math.max(Number(args.waitMs ?? AWAIT_WINDOW.defaultMs) || 0, 0), AWAIT_WINDOW.maxMs);
+  const chatArg = String(args.chat ?? '').trim();
+  return mailBotAndWait({
+    bot,
+    args,
+    chatId: chatArg && chatArg !== 'new' ? chatArg : null,
+    waitMs: clampAskWait(args.waitMs),
+    buildArgv: (retryRequest) => {
+      if (!String(args.message ?? '').trim()) throw new Error('ask_bot requires message (or askId to keep waiting)');
+      return buildBotMailArgv({ bot, message: args.message, subject: args.subject, chat: chatArg, retryRequest });
+    },
+  });
+}
+
+/**
+ * Send bot mail once per requestId (unless args.askId resumes an earlier one),
+ * then wait for the bot's reply in the sender's inbox.
+ */
+async function mailBotAndWait({ bot, args, chatId, waitMs, buildArgv, scope = '' }) {
   const clientKey = currentClientKey();
   const requestId = String(args.requestId ?? '').trim() || null;
-  const memoKey = requestId ? `${clientKey}\0${bot.toLowerCase()}\0${requestId}` : null;
+  const retryKey = requestId ? `${scope}${requestId}` : null;
+  const memoKey = retryKey ? `${clientKey}\0${bot.toLowerCase()}\0${retryKey}` : null;
   let askId = String(args.askId ?? '').trim() || (memoKey && botAskIdsByRequest.get(memoKey)) || null;
   if (askId && !/^msg_[A-Za-z0-9_-]+$/.test(askId)) throw new Error('askId must be the msg_… id ask_bot returned');
-  const chatArg = String(args.chat ?? '').trim();
-  const chatId = chatArg && chatArg !== 'new' ? chatArg : null;
   const askedAt = new Date().toISOString().replace(/\.\d+Z$/, 'Z');
 
   if (!askId) {
-    if (!String(args.message ?? '').trim()) throw new Error('ask_bot requires message (or askId to keep waiting)');
-    const argv = buildBotQuestionArgv({
-      bot,
-      message: args.message,
-      subject: args.subject,
-      chat: chatArg,
-      retryRequest: requestId ? botAskRetryRequestId({ clientKey, bot, requestId }) : null,
-    });
+    const argv = buildArgv(retryKey ? botAskRetryRequestId({ clientKey, bot, requestId: retryKey }) : null);
     const policy = CLI_POLICY.evaluate(argv);
     if (!policy.ok) return policy.rejection;
     let asker = null;
@@ -2910,7 +2945,8 @@ async function askBot(args = {}) {
   const started = Date.now();
   const ask = botAsks.get(askId) || { askedAt: null, chatId, asker: null };
   const chatHandle = ask.chatId ? `orca_session_id:${ask.chatId}` : null;
-  let replies = { answers: [], question: null };
+  const shownKey = await newsKey({ create: false });
+  let replies = { answers: [], questions: [], question: null };
   let inboxError = null;
   let lostChat;
   for (;;) {
@@ -2934,10 +2970,151 @@ async function askBot(args = {}) {
     const left = started + waitMs - Date.now();
     if (left <= 0) break;
     await sleep(Math.min(ASK_BOT_POLL_MS, left));
+    if (currentRequestSignal()?.aborted) throw requestCancelledError();
   }
-  const result = botAskResult({ bot, askId, chatId: ask.chatId, requestId, replies, waitedMs: Date.now() - started, lostChat });
+  const picked = pickBotReply(replies, shownKey ? botNewsShown.shown(shownKey) : new Set());
+  const result = botAskResult({
+    bot, askId, chatId: ask.chatId, requestId, replies: picked.replies, later: picked.later, waitedMs: Date.now() - started, lostChat,
+  });
   statusBoard?.askUpdated({ askId, bot, client: clientKey, status: result.status });
+  const shownIds = [...picked.replies.answers, ...(picked.replies.question ? [picked.replies.question] : [])].map((m) => m.id);
+  if (shownIds.length) await markShownOnResponse(shownIds, shownKey);
   return inboxError ? { ...result, inbox_error: inboxError } : result;
+}
+
+const botNewsShown = createShownMarks({
+  filePath: path.join(AUDIT_DIR, 'bot-news-shown.json'),
+  onDegraded: (e) => console.error(`WARN: bot news marks file unavailable (${e?.code || e?.message || e}); keeping them in this process only`),
+});
+
+/** This client's mailbox key for news marks, or null when it has no sender yet. */
+async function newsKey({ create = true } = {}) {
+  const sender = await resolveSenderTerminal({ create }).catch((e) => {
+    if (e?.name === 'AbortError') throw e;
+    return null;
+  });
+  return sender?.handle ? `${currentClientKey()}|${sender.handle}` : null;
+}
+
+/** Mark ids shown once the response is out (on HTTP, now); a lost response leaves them new. */
+async function markShownOnResponse(ids, key = null) {
+  key ||= await newsKey({ create: false });
+  if (!key) return;
+  const mark = () => {
+    try {
+      botNewsShown.mark(key, ids);
+    } catch (e) {
+      console.error(`WARN: bot news marks not saved (${e?.message || e})`);
+    }
+  };
+  if (!onResponseOutcome((delivered) => { if (delivered) mark(); })) mark();
+}
+
+async function botNames() {
+  const listed = await runJson(['bot', 'list', '--json'], { timeoutMs: 20_000, injectSender: false });
+  if (listed.ok === false) throw new Error(`bot list failed: ${JSON.stringify(listed.envelope?.error || listed.error || 'unknown')}`);
+  return (listed.envelope?.result?.bots || []).map((b) => b?.name).filter(Boolean);
+}
+
+async function botNews() {
+  try {
+    await ensureRuntimeReady();
+  } catch (e) {
+    return runtimeGuardRejection(e);
+  }
+  const key = await newsKey();
+  if (!key) return { ok: false, status: 'failed', error: { code: 'no_sender_terminal', message: 'coordinator terminal not resolved; nothing was read' } };
+  const inbox = await runJson(['orchestration', 'inbox', '--limit', String(ASK_BOT_INBOX_LIMIT), '--full', '--json']);
+  if (inbox.ok === false) {
+    return { ok: false, status: 'failed', error: inbox.envelope?.error || { code: 'inbox_failed', message: inbox.error || 'inbox read failed' } };
+  }
+  const since = new Date(Date.now() - BOT_NEWS_LOOKBACK_MS).toISOString().replace(/\.\d+Z$/, 'Z');
+  const candidates = botNewsCandidates(inbox.envelope?.result?.messages, { shown: botNewsShown.shown(key), since });
+  const chatsByBot = {};
+  if (candidates.length) {
+    const bots = newsNeedsAllChats(candidates) ? await botNames() : newsBots(candidates);
+    for (const bot of bots) {
+      const chats = await runJson(['bot', 'chats', '--bot', bot, '--all', '--json'], { timeoutMs: 15_000, injectSender: false });
+      chatsByBot[bot] = chats.envelope?.result?.chats || [];
+    }
+  }
+  const entries = botNewsEntries(candidates, indexBotChats(chatsByBot));
+  if (entries.length) await markShownOnResponse(entries.map((e) => e.id), key);
+  return botNewsResult(entries);
+}
+
+async function pendingItems() {
+  try {
+    await ensureRuntimeReady();
+  } catch (e) {
+    return runtimeGuardRejection(e);
+  }
+  const entries = [];
+  const errors = [];
+  for (const bot of await botNames()) {
+    const listed = await runJson(
+      ['bot', 'item', 'list', '--bot', bot, '--status', 'needs-you', '--limit', '100', '--json'],
+      { timeoutMs: 20_000, injectSender: false },
+    );
+    if (listed.ok === false) {
+      errors.push({ bot, error: listed.envelope?.error || listed.error || 'item list failed' });
+      continue;
+    }
+    for (let item of listed.envelope?.result?.items || []) {
+      if (!item?.question) item = (await botItem(item.number)) || item;
+      entries.push(needsYouEntry(bot, item));
+    }
+  }
+  return pendingResult(entries, errors);
+}
+
+async function botItem(number) {
+  const shown = await runJson(['bot', 'item', 'show', String(number), '--json'], { timeoutMs: 20_000, injectSender: false });
+  return shown.ok === false ? null : shown.envelope?.result?.item || null;
+}
+
+async function answerItem(args = {}) {
+  try {
+    await ensureRuntimeReady();
+  } catch (e) {
+    return runtimeGuardRejection(e);
+  }
+  const bot = normalizeBotName(args.bot);
+  const n = String(args.item ?? '').trim().replace(/^#/, '');
+  const answer = String(args.answer ?? '').trim();
+  if (!bot) throw new Error('answer_item requires bot (a name from `bot list`)');
+  if (!/^\d+$/.test(n)) throw new Error('answer_item requires item (the item number)');
+  if (!answer && !args.askId) throw new Error('answer_item requires answer');
+  const item = args.askId ? null : await botItem(n);
+  if (!args.askId) {
+    const refuse = (code, text) => ({ ok: false, text, status: code, bot, item: Number(n) });
+    if (!item) return refuse('not_found', `There is no item ${n}.`);
+    const owner = String(item.owner?.name || '');
+    if (owner && owner.toLowerCase() !== bot.toLowerCase()) return refuse('wrong_bot', `Item ${n} belongs to ${owner}, not ${bot}.`);
+    if (item.status !== 'needs_you' || !itemQuestions(item).length) return refuse('no_question', `Item ${n} has no open question.`);
+  }
+  const result = await mailBotAndWait({
+    bot,
+    args,
+    chatId: null,
+    waitMs: clampAskWait(args.waitMs, 0),
+    scope: `item:${n}\0`,
+    buildArgv: (retryRequest) => buildBotMailArgv({
+      bot,
+      type: 'handoff',
+      item: n,
+      subject: `Owner's answer on item #${n}`,
+      message: itemAnswerBody({ item: n, title: item.title, questions: itemQuestions(item), answer }),
+      retryRequest,
+    }),
+  });
+  if (!result.askId) return result;
+  return {
+    ...result,
+    ...(result.status === 'waiting' ? { text: `Sent your answer to ${bot} on item ${n}. ${bot} has not replied yet.` } : {}),
+    item: Number(n),
+    messageId: result.askId,
+  };
 }
 
 async function releaseWorker(args = {}) {
@@ -3084,14 +3261,16 @@ const TOOLS = [
         types: { type: 'string', description: `Message types; default ${DEFAULT_WAIT_TYPES}` },
         peek: { type: 'boolean', description: 'Peek without consuming' },
         all: { type: 'boolean', description: 'For check: all messages' },
-        bot: { type: 'string', description: 'For ask_bot: bot name from `bot list` (e.g. Orky)' },
+        bot: { type: 'string', description: 'For ask_bot/answer_item: bot name from `bot list` (e.g. Orky)' },
         message: { type: 'string', description: 'For ask_bot: the question to send' },
         chat: { type: 'string', description: 'For ask_bot: chat id from `bot chats`, or "new"; default the Home Chat' },
         subject: { type: 'string', description: 'For ask_bot: subject line (default: first line of message)' },
-        askId: { type: 'string', description: 'For ask_bot: keep waiting on an earlier ask (no message sent)' },
+        askId: { type: 'string', description: 'For ask_bot/answer_item: keep waiting on an earlier ask (no message sent)' },
+        item: { type: 'number', description: 'For answer_item: the Needs-you item number from pending' },
+        answer: { type: 'string', description: "For answer_item: the owner's answer to the item's open question" },
         requestId: {
           type: 'string',
-          description: 'For ask_bot: your idempotency key; a retry with the same one never mails the bot twice',
+          description: 'For ask_bot/answer_item: your idempotency key; a retry with the same one never mails the bot twice',
         },
         verbose: {
           type: 'boolean',
@@ -3123,6 +3302,9 @@ const TOOL_ALIASES = {
   check: 'check',
   orca_check: 'check',
   ask_bot: 'ask_bot',
+  news: 'news',
+  pending: 'pending',
+  answer_item: 'answer_item',
 };
 
 function pickArgs(args = {}) {
@@ -3194,7 +3376,7 @@ async function healthPayload({ verbose = false } = {}) {
       workerUid: workerIsolationHealth(WORKER_ISOLATION),
     },
     hindsightTarget: HINDSIGHT_URL.href,
-    actions: ['health', 'dispatch', 'await', 'release', 'guide', 'check', 'ask_bot', 'cli'],
+    actions: ['health', 'dispatch', 'await', 'release', 'guide', 'check', 'ask_bot', 'news', 'pending', 'answer_item', 'cli'],
     toolsets: TOOLSET_GATE.snapshot(),
     actionAnnotations: ACTION_ANNOTATIONS,
     audit: {
@@ -3281,14 +3463,14 @@ async function callTool(name, args = {}) {
     else if (action === 'release' || action === 'release_worker') op = 'release';
     else if (action === 'guide' || action === 'coordinator') op = 'guide';
     else if (action === 'check' || action === 'orca_check') op = 'check';
-    else if (action === 'ask_bot') op = 'ask_bot';
+    else if (['ask_bot', 'news', 'pending', 'answer_item'].includes(action)) op = action;
     else if (action === 'cli' || action === '') {
       // default: raw CLI if args present, else health (so empty call still useful)
       if (Array.isArray(a.args) && a.args.length) op = 'cli';
       else if (!action) op = 'health';
       else op = 'cli';
     } else {
-      throw new Error(`unknown action "${a.action}". Use health|dispatch|await|release|guide|check|ask_bot|cli`);
+      throw new Error(`unknown action "${a.action}". Use health|dispatch|await|release|guide|check|ask_bot|news|pending|answer_item|cli`);
     }
   }
   // Capability toolset gate (after action resolve, before orch lock).
@@ -3594,6 +3776,9 @@ async function callToolUnlocked(op, a) {
   }
 
   if (op === 'ask_bot') return askBot(a);
+  if (op === 'news') return botNews();
+  if (op === 'pending') return pendingItems();
+  if (op === 'answer_item') return answerItem(a);
 
   if (op === 'check') {
     const waitMs = Math.min(Math.max(a.waitMs ?? AWAIT_WINDOW.defaultMs, 0), AWAIT_WINDOW.maxMs);
@@ -4547,7 +4732,14 @@ function startStdioServer() {
       return undefined;
     };
     return requestContext.run(
-      { clientKey, sessionId, authKind: 'stdio-env', signal: controller.signal, responseHooks },
+      {
+        clientKey,
+        sessionId,
+        authKind: 'stdio-env',
+        signal: controller.signal,
+        responseHooks,
+        progress: STDIO_PROGRESS_MS > 0 && progressTokenFor(msg) != null,
+      },
       () => handleRpc(msg, { sessionId }),
     ).then((handled) => {
       if (handled.sessionId) sessionId = handled.sessionId;
