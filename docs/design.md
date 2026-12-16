@@ -209,6 +209,9 @@ sid so subsequent POSTs with that header are recognized.
   `X-Forwarded-*` headers.
 - `ORCA_BRIDGE_REDIRECT_ALLOW` — comma-separated redirect URI prefixes after
   authorize (open-redirect protection). Default includes Hyperagent.
+  Loopback redirects (RFC 8252: `http://127.0.0.1`, `http://[::1]` or
+  `http://localhost`, any port and path) are always allowed, for desktop
+  clients such as Codex.
 
 ### Path-inserted well-known (RFC 8414 / 9728)
 

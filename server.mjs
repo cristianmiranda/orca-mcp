@@ -70,6 +70,8 @@ import {
   replyEnvelopeIsQuestionAnswer,
   isStaleDeliveryError,
   explainStaleDeliveryError,
+  redirectAllowed,
+  LOOPBACK_REDIRECT_PATTERNS,
 } from './lib/security-core.mjs';
 import {
   createCliPolicy,
@@ -1056,9 +1058,6 @@ function logRequest(req, extra = '') {
   ];
   if (extra) bits.push(extra);
   log(bits.join(' '));
-}
-function redirectAllowed(uri) {
-  try { return REDIRECT_ALLOW.some((p) => uri.startsWith(p)); } catch { return false; }
 }
 function originFor(req) {
   if (PUBLIC_ORIGIN) return PUBLIC_ORIGIN;
@@ -4267,8 +4266,8 @@ async function handleOAuth(req, res, cleanPath, origin) {
     const q = u.searchParams;
     if (req.method === 'GET') {
       const redirectUri = q.get('redirect_uri') || '';
-      if (!redirectAllowed(redirectUri)) {
-        return sendJson(res, 400, { error: 'invalid redirect_uri', allowed_prefixes: REDIRECT_ALLOW });
+      if (!redirectAllowed(redirectUri, REDIRECT_ALLOW)) {
+        return sendJson(res, 400, { error: 'invalid redirect_uri', allowed_prefixes: [...REDIRECT_ALLOW, ...LOOPBACK_REDIRECT_PATTERNS] });
       }
       const hidden = ['client_id', 'redirect_uri', 'state', 'code_challenge', 'code_challenge_method', 'scope', 'response_type']
         .map((k) => `<input type="hidden" name="${k}" value="${htmlEscape(q.get(k) || '')}">`).join('');
@@ -4294,7 +4293,7 @@ button{margin-top:14px;padding:10px 18px;font-size:15px;cursor:pointer}small{col
         return res.end('<meta charset="utf-8"><p>Invalid token. <a href="javascript:history.back()">Back</a></p>');
       }
       const redirectUri = form.get('redirect_uri') || '';
-      if (!redirectAllowed(redirectUri)) return sendJson(res, 400, { error: 'invalid redirect_uri' });
+      if (!redirectAllowed(redirectUri, REDIRECT_ALLOW)) return sendJson(res, 400, { error: 'invalid redirect_uri' });
       pruneCodes();
       const code = b64url(randomBytes(24));
       authCodes.set(code, {

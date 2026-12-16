@@ -264,7 +264,7 @@ Register it in the MCP client in one of two ways:
   ```text
   https://your-host.example.ts.net/mcp
   ```
-  The client discovers OAuth metadata, registers itself (Dynamic Client Registration) and opens a browser, where you enter the master token once. Issued access tokens are stored in `~/.orca-bridge-tokens.json`. The `https://hyperagent.com/` redirect prefix is allowed by default. For other clients, set `ORCA_BRIDGE_REDIRECT_ALLOW="https://your-client.example/,…"`.
+  The client discovers OAuth metadata, registers itself (Dynamic Client Registration) and opens a browser, where you enter the master token once. Issued access tokens are stored in `~/.orca-bridge-tokens.json`. The `https://hyperagent.com/` redirect prefix is allowed by default. For other clients, set `ORCA_BRIDGE_REDIRECT_ALLOW="https://your-client.example/,…"`. Loopback redirects (`http://127.0.0.1`, `http://[::1]`, `http://localhost`, any port) are always allowed, so desktop clients such as Codex work without extra setup.
 - **Path token (debug / curl).**
   ```text
   https://your-host.example.ts.net/t/<ORCA_BRIDGE_TOKEN>/mcp
