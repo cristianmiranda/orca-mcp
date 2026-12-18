@@ -549,6 +549,7 @@ if (process.argv.includes('--doctor')) {
     nodeVersion: process.version,
     platform: process.platform,
     tokenLength: (process.env.ORCA_BRIDGE_TOKEN || '').length,
+    tokenOptional: !STDIO_MODE && String(process.env.ORCA_BRIDGE_AUTH || '').trim().toLowerCase() === ACCESS_MODE,
     orca: ORCA_BINARY,
     // Same launch options (cwd, env, buffer) and envelope rule as the live bridge.
     runStatus: () => runOrca(['status', '--json'], { timeoutMs: 15_000, signal: null }),
@@ -960,10 +961,6 @@ function coordinatorGuide() {
 }
 
 const TOKEN = process.env.ORCA_BRIDGE_TOKEN || '';
-if (!TOKEN || TOKEN.length < 16) {
-  console.error('FATAL: set ORCA_BRIDGE_TOKEN (>=16 chars), e.g. `openssl rand -hex 32`');
-  process.exit(1);
-}
 const HINDSIGHT_URL = new URL(process.env.HINDSIGHT_URL || 'http://127.0.0.1:8888');
 const startedAt = Date.now();
 /** Lazy runtime probe cache (NAS-246) — TTL'd status for dispatch/await/release. */
@@ -991,6 +988,11 @@ if (!STDIO_MODE) {
   }
 }
 const accessGate = ACCESS ? createAccessGate(ACCESS) : null;
+// Cloudflare Access mode opens nothing with the master token, so it may be unset.
+if (!ACCESS && (!TOKEN || TOKEN.length < 16)) {
+  console.error('FATAL: set ORCA_BRIDGE_TOKEN (>=16 chars), e.g. `openssl rand -hex 32`');
+  process.exit(1);
+}
 
 // --- OAuth 2.0 (PKCE) state -------------------------------------------------
 // Bridge is its own authorization server + resource server. A human enters the
@@ -4118,7 +4120,9 @@ function authenticate(req) {
 const accessClaimShapes = new Set();
 async function authenticateAccess(req) {
   const claims = await accessGate.verify(req.headers);
-  const shape = Object.keys(claims).sort().join(',');
+  const shape = Object.keys(claims).sort()
+    .map((k) => (claims[k] && typeof claims[k] === 'object' && !Array.isArray(claims[k]) ? `${k}{${Object.keys(claims[k]).sort().join(',')}}` : k))
+    .join(',');
   if (!accessClaimShapes.has(shape) && accessClaimShapes.size < 20) {
     accessClaimShapes.add(shape);
     log(`access: JWT claims ${shape}`);

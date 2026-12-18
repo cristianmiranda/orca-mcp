@@ -296,9 +296,9 @@ In this mode:
 
 - Every HTTP request, `/mcp` included, needs the Access JWT. The bridge checks it itself: RS256 against `https://<team>/cdn-cgi/access/certs` (kept an hour, reloaded when a new key id shows up), `iss` is `https://<team>`, `aud` holds the AUD, `exp`/`nbf` within 60 s. No JWT gives 401, a bad one or an email off the list 403.
 - The bridge's own OAuth is off: no discovery, `/register`, `/authorize` or `/token`, and no master token over HTTP (`Bearer <master>`, `/t/<master>/`). They cannot coexist: Managed OAuth replaces the 401 and `WWW-Authenticate` answer.
-- `ORCA_BRIDGE_TOKEN` is still required at boot; it no longer opens anything over HTTP.
+- `ORCA_BRIDGE_TOKEN` is not needed (stdio and the default mode still require it).
 - `/worker/orch` (Linux worker isolation) still answers local workers. A request through the tunnel (it carries `cf-ray`) needs the JWT there too.
-- Clients are keyed `access:<hash>` by the email in the JWT plus the OAuth client when Access names one, else the `clientInfo.name` the MCP client sends on `initialize`. The status file records the email, country and app for each.
+- Clients are keyed `access:<hash>` by the email in the JWT plus the OAuth client when Access names one (top level or in its `oauth` claim), else the `clientInfo.name` the MCP client sends on `initialize`. The status file records the email, country and app for each. The first time the bridge sees each shape of JWT it logs the claim names, never their values.
 
 Compared with the bridge's own OAuth, you lose: per-client tokens in `~/.orca-bridge-tokens.json` and revoking one client there (revoke in Cloudflare instead: Zero Trust → My Team → Users → revoke sessions), the client's name from its redirect site, and the login's IP and browser in the status file (Cloudflare's Access logs keep them). Two connectors from the same email with the same app name share one coordinator.
 
