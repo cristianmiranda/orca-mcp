@@ -78,6 +78,7 @@
     "lib/test-env.mjs",
     "lib/bot-ask.mjs",
     "lib/status-board.mjs",
+    "lib/access-jwt.mjs",
     "scripts/",
     "docs/",
     "COORDINATOR.md",

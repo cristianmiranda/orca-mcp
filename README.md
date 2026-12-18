@@ -281,6 +281,47 @@ curl -sS -X POST "https://your-host.example.ts.net/t/$ORCA_BRIDGE_TOKEN/mcp" \
 
 Use a separate OAuth client per coordinator: each one gets its own sender pin, so several coordinators can share one bridge without fencing each other.
 
+#### Cloudflare Access mode
+
+Behind a Cloudflare Tunnel you can hand the whole login to Cloudflare Access instead. With **Managed OAuth**, Access is the OAuth server for MCP clients (discovery, registration, authorize, token) and a browser gets the normal Access login. The bridge then trusts only requests that carry a valid `Cf-Access-Jwt-Assertion`.
+
+```bash
+ORCA_BRIDGE_AUTH=cloudflare-access
+ORCA_BRIDGE_ACCESS_TEAM=your-team.cloudflareaccess.com
+ORCA_BRIDGE_ACCESS_AUD=<the Access application's AUD tag>
+ORCA_BRIDGE_ACCESS_EMAILS=you@example.com      # optional second check
+```
+
+In this mode:
+
+- Every HTTP request, `/mcp` included, needs the Access JWT. The bridge checks it itself: RS256 against `https://<team>/cdn-cgi/access/certs` (kept an hour, reloaded when a new key id shows up), `iss` is `https://<team>`, `aud` holds the AUD, `exp`/`nbf` within 60 s. No JWT gives 401, a bad one or an email off the list 403.
+- The bridge's own OAuth is off: no discovery, `/register`, `/authorize` or `/token`, and no master token over HTTP (`Bearer <master>`, `/t/<master>/`). They cannot coexist: Managed OAuth replaces the 401 and `WWW-Authenticate` answer.
+- `ORCA_BRIDGE_TOKEN` is not needed (stdio and the default mode still require it).
+- `/worker/orch` (Linux worker isolation) still answers local workers. A request through the tunnel (it carries `cf-ray`) needs the JWT there too.
+- Clients are keyed `access:<hash>` by the email in the JWT plus the OAuth client when Access names one (top level or in its `oauth` claim), else the `clientInfo.name` the MCP client sends on `initialize`. The status file records the email, country and app for each. The first time the bridge sees each shape of JWT it logs the claim names, never their values.
+
+Compared with the bridge's own OAuth, you lose: per-client tokens in `~/.orca-bridge-tokens.json` and revoking one client there (revoke in Cloudflare instead: Zero Trust → My Team → Users → revoke sessions), the client's name from its redirect site, and the login's IP and browser in the status file (Cloudflare's Access logs keep them). Two connectors from the same email with the same app name share one coordinator.
+
+Cloudflare setup:
+
+1. One self-hosted Access application on the **bare host** (`orca.example.com`, no path), with an Allow policy for your email. Remove any path-scoped app on the same host.
+2. Turn on Managed OAuth for it, with dynamic client registration. Through the API:
+   ```json
+   "oauth_configuration": {
+     "enabled": true,
+     "grant": { "session_duration": "336h", "access_token_lifetime": "15m" },
+     "dynamic_client_registration": {
+       "enabled": true,
+       "allowed_uris": ["https://claude.ai/*", "https://claude.com/*", "https://chatgpt.com/*", "https://grok.com/*"],
+       "allow_any_on_localhost": true,
+       "allow_any_on_loopback": true
+     }
+   }
+   ```
+   Localhost and loopback cover desktop clients such as Codex. `/*` matches every path below; anything else must match exactly.
+3. Copy the application's AUD tag into `ORCA_BRIDGE_ACCESS_AUD` and restart the bridge.
+4. Connect a client with `https://orca.example.com/mcp`: it finds Access's OAuth metadata, and you log in to Access in the browser.
+
 ---
 
 ## Tools
@@ -436,6 +477,11 @@ Ownership is enforced: a foreign handle fails with `handle_not_owned`.
 | `ORCA_BRIDGE_REDIRECT_ALLOW` | HTTP | Comma-separated allowed `redirect_uri` prefixes (ChatGPT: `https://chatgpt.com/`, Claude.ai: `https://claude.ai/`, Grok: `https://grok.com/`) |
 | `ORCA_BRIDGE_STATUS_FILE` | both | Live status for a status bar on the same host: clients named by the site their login returned to, who approved each login and from where (Cloudflare Access email, IP, country, browser), what the client registered as and its MCP clientInfo, the account hints a provider sends (ChatGPT's anonymous `openai/subject`, locale, coarse location), last call, bot questions in flight, failed logins. Default `<audit dir>/status.json` in HTTP mode, off on stdio; `off` disables it. A file, not an endpoint: the HTTP port is what a tunnel publishes |
 | `ORCA_BRIDGE_MASTER_TOKEN_MCP` | HTTP | `0` limits the master token to the `/authorize` form: no `Bearer <master>`, no `/t/<master>/` path. Every client then needs an OAuth token, so whatever guards `/authorize` (for example Cloudflare Access) guards the bridge. Default: allowed |
+| `ORCA_BRIDGE_AUTH` | HTTP | `cloudflare-access` turns on [Cloudflare Access mode](#cloudflare-access-mode): every request needs a valid Access JWT, and the bridge's own OAuth and the master token are off. Default `oauth` |
+| `ORCA_BRIDGE_ACCESS_TEAM` | HTTP | Access team domain (`name.cloudflareaccess.com`); required in Access mode |
+| `ORCA_BRIDGE_ACCESS_AUD` | HTTP | AUD tag(s) of the Access application, comma-separated; required in Access mode |
+| `ORCA_BRIDGE_ACCESS_EMAILS` | HTTP | Optional comma-separated emails allowed in Access mode, checked after the JWT |
+| `ORCA_BRIDGE_ACCESS_CERTS_URL` | HTTP | Where to read the team's keys (default `https://<team>/cdn-cgi/access/certs`; for tests) |
 | `PORT` | HTTP | Listen port (default `8787`; `--port` wins) |
 | `HINDSIGHT_URL` | HTTP | Hindsight proxy target (default `http://127.0.0.1:8888`) |
 
@@ -466,7 +512,7 @@ The bridge writes these files without changing their owner, and at boot logs a `
 
 Read the [Security warning](#security-warning) first. In short:
 
-- **Auth.** stdio is authenticated by `ORCA_BRIDGE_TOKEN` in the host's environment. HTTP accepts OAuth 2.0 + PKCE access tokens or the path token. Tokens are compared in constant time. To revoke issued tokens, delete `~/.orca-bridge-tokens.json` and restart. To rotate the master token, set a new `ORCA_BRIDGE_TOKEN`, restart and re-pair clients.
+- **Auth.** stdio is authenticated by `ORCA_BRIDGE_TOKEN` in the host's environment. HTTP accepts OAuth 2.0 + PKCE access tokens or the path token. In Cloudflare Access mode HTTP accepts only a valid Access JWT. Tokens are compared in constant time. To revoke issued tokens, delete `~/.orca-bridge-tokens.json` and restart. To rotate the master token, set a new `ORCA_BRIDGE_TOKEN`, restart and re-pair clients.
 - **Network.** HTTP listens on `127.0.0.1` only. Never open the port to the internet directly; terminate TLS at a Funnel or reverse proxy.
 - **Process.** The bridge runs only the Orca binary, never a shell.
 - **Surface.** All toolsets are on by default. Restrict them with `ORCA_BRIDGE_TOOLSETS` / `--read-only`. `cli` accepts only allowlisted argv forms.

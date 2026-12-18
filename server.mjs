@@ -215,6 +215,13 @@ import {
   accountFromMeta,
 } from './lib/status-board.mjs';
 import {
+  resolveAccessConfig,
+  createAccessGate,
+  accessIdentity,
+  accessClientKey,
+  ACCESS_MODE,
+} from './lib/access-jwt.mjs';
+import {
   AGENT_SURFACE_ARGS,
   worktreeCreateAgentHandle,
   worktreeCreateLaunchKind,
@@ -542,6 +549,7 @@ if (process.argv.includes('--doctor')) {
     nodeVersion: process.version,
     platform: process.platform,
     tokenLength: (process.env.ORCA_BRIDGE_TOKEN || '').length,
+    tokenOptional: !STDIO_MODE && String(process.env.ORCA_BRIDGE_AUTH || '').trim().toLowerCase() === ACCESS_MODE,
     orca: ORCA_BINARY,
     // Same launch options (cwd, env, buffer) and envelope rule as the live bridge.
     runStatus: () => runOrca(['status', '--json'], { timeoutMs: 15_000, signal: null }),
@@ -953,10 +961,6 @@ function coordinatorGuide() {
 }
 
 const TOKEN = process.env.ORCA_BRIDGE_TOKEN || '';
-if (!TOKEN || TOKEN.length < 16) {
-  console.error('FATAL: set ORCA_BRIDGE_TOKEN (>=16 chars), e.g. `openssl rand -hex 32`');
-  process.exit(1);
-}
 const HINDSIGHT_URL = new URL(process.env.HINDSIGHT_URL || 'http://127.0.0.1:8888');
 const startedAt = Date.now();
 /** Lazy runtime probe cache (NAS-246) — TTL'd status for dispatch/await/release. */
@@ -973,6 +977,22 @@ const REDIRECT_ALLOW = (process.env.ORCA_BRIDGE_REDIRECT_ALLOW || 'https://hyper
 // ORCA_BRIDGE_MASTER_TOKEN_MCP=0: the master token only works on the /authorize
 // form, so every MCP client needs an OAuth token (and whatever guards /authorize).
 const MASTER_TOKEN_ON_MCP = process.env.ORCA_BRIDGE_MASTER_TOKEN_MCP !== '0';
+// ORCA_BRIDGE_AUTH=cloudflare-access: Cloudflare Access (Managed OAuth) is the
+// only login; the bridge's own OAuth and the master token are off over HTTP.
+let ACCESS = null;
+if (!STDIO_MODE) {
+  try { ACCESS = resolveAccessConfig(process.env); }
+  catch (e) {
+    console.error(`FATAL: ${e.message}`);
+    process.exit(1);
+  }
+}
+const accessGate = ACCESS ? createAccessGate(ACCESS) : null;
+// Cloudflare Access mode opens nothing with the master token, so it may be unset.
+if (!ACCESS && (!TOKEN || TOKEN.length < 16)) {
+  console.error('FATAL: set ORCA_BRIDGE_TOKEN (>=16 chars), e.g. `openssl rand -hex 32`');
+  process.exit(1);
+}
 
 // --- OAuth 2.0 (PKCE) state -------------------------------------------------
 // Bridge is its own authorization server + resource server. A human enters the
@@ -1562,7 +1582,7 @@ async function resolveSenderTerminalUnshared({ force = false, create = true } = 
     if (hit) return hit;
   }
   // Suffix match: oauth/sid short id still visible in title if Orca preserved any of it.
-  const short = clientKey.replace(/^(oauth|sid):/, '').slice(0, 10);
+  const short = clientKey.replace(/^(oauth|access|sid):/, '').slice(0, 10);
   if (short && clientTitle !== SENDER_TERMINAL_TITLE) {
     const bySuffix = terminals.find((t) => String(t.title || '').includes(short));
     if (bySuffix) {
@@ -4092,6 +4112,34 @@ function authenticate(req) {
   });
 }
 
+/**
+ * Access mode: a valid Cf-Access-Jwt-Assertion on every request, session or
+ * not. The client key is the person plus the OAuth client Access names, else
+ * the one its MCP session got on initialize (person plus clientInfo name).
+ */
+const accessClaimShapes = new Set();
+async function authenticateAccess(req) {
+  const claims = await accessGate.verify(req.headers);
+  const shape = Object.keys(claims).sort()
+    .map((k) => (claims[k] && typeof claims[k] === 'object' && !Array.isArray(claims[k]) ? `${k}{${Object.keys(claims[k]).sort().join(',')}}` : k))
+    .join(',');
+  if (!accessClaimShapes.has(shape) && accessClaimShapes.size < 20) {
+    accessClaimShapes.add(shape);
+    log(`access: JWT claims ${shape}`);
+  }
+  const identity = accessIdentity(claims);
+  pruneSessions();
+  const sid = sessionIdFrom(req);
+  const rec = sid ? touchSession(sid) : null;
+  const owned = rec?.clientKey?.startsWith('access:') && rec.accessEmail === identity.email;
+  const clientKey = owned && !identity.client ? rec.clientKey : accessClientKey(identity);
+  if (rec) {
+    rec.clientKey = clientKey;
+    rec.accessEmail = identity.email;
+  }
+  return { path: req.url || '/', sessionId: rec ? sid : '', authKind: ACCESS_MODE, clientKey, access: identity };
+}
+
 function wantsEventStream(req) {
   const accept = String(req.headers['accept'] || '');
   return accept.split(',').some((part) => part.trim().toLowerCase().startsWith('text/event-stream'));
@@ -4427,18 +4475,31 @@ const server = http.createServer(async (req, res) => {
   }
 
   // NAS-258: HMAC-gated worker orch relay — before bearer token gate.
-  if (preAuthPath === '/worker/orch') {
+  // In Access mode only local workers reach it without a JWT: anything through
+  // the tunnel carries Cloudflare's cf-ray.
+  if (preAuthPath === '/worker/orch' && !(accessGate && headerHas(req, 'cf-ray'))) {
     return handleWorkerOrchHttp(req, res);
   }
 
   // OAuth endpoints and discovery are handled BEFORE the token gate.
-  if (preAuthPath.startsWith('/.well-known/') || preAuthPath === '/authorize'
-      || preAuthPath === '/token' || preAuthPath === '/register') {
+  if (!accessGate && (preAuthPath.startsWith('/.well-known/') || preAuthPath === '/authorize'
+      || preAuthPath === '/token' || preAuthPath === '/register')) {
     const handled = await handleOAuth(req, res, preAuthPath, origin);
     if (handled !== false) return;
   }
 
-  const auth = authenticate(req);
+  let auth;
+  if (accessGate) {
+    try { auth = await authenticateAccess(req); }
+    catch (e) {
+      log(`${e.status || 403} ${req.method} <redacted-path> access: ${e.message}`);
+      statusBoard?.authFailed({ host: 'cloudflare-access', ip: req.headers['cf-connecting-ip'] || null });
+      res.writeHead(e.status || 403, { ...corsHeaders(), 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ error: e.status === 401 ? 'unauthorized' : 'forbidden', detail: e.message }));
+    }
+  } else {
+    auth = authenticate(req);
+  }
   if (auth === null) {
     log(`401 ${req.method} <redacted-path> auth=0 sid=${sessionIdFrom(req) ? '1' : '0'}`);
     res.writeHead(401, {
@@ -4452,7 +4513,7 @@ const server = http.createServer(async (req, res) => {
   }
   const cleanPath = auth.path.split('?')[0];
   let sessionId = (auth.sessionId && touchSession(auth.sessionId)) ? auth.sessionId : '';
-  const clientKey = auth.clientKey || 'default';
+  let clientKey = auth.clientKey || 'default';
 
   return requestContext.run({ clientKey, sessionId, authKind: auth.authKind, signal: requestAbort.signal }, async () => {
   if (cleanPath.startsWith('/hindsight/') || cleanPath === '/hindsight') {
@@ -4522,6 +4583,11 @@ const server = http.createServer(async (req, res) => {
       return sendRpc(req, res, rpcError(null, -32600, 'batching not supported'), { status: 400 });
     }
 
+    if (auth.access && msg.method === 'initialize' && !auth.access.client) {
+      clientKey = accessClientKey(auth.access, msg.params?.clientInfo?.name);
+      requestContext.getStore().clientKey = clientKey;
+    }
+    if (auth.access) statusBoard?.clientDetails(clientKey, { access: auth.access });
     log(`rpc ${msg.method} auth=${auth.authKind} client=${clientKey.slice(0, 18)}`);
     const handled = await handleRpc(msg, { sessionId });
     const reply = handled.response;
@@ -4538,6 +4604,7 @@ const server = http.createServer(async (req, res) => {
           clientKey,
         });
       }
+      if (auth.access) sessions.get(sessionId).accessEmail = auth.access.email;
     }
     return sendRpc(req, res, reply, { sessionId });
   }
@@ -4861,7 +4928,9 @@ function startHttpServer() {
     log(`orca binary: ${orcaBinary()} | hindsight proxy → ${HINDSIGHT_URL.href}`);
     log(`toolsets: [${TOOLSET_GATE.enabledList.join(',')}] source=${TOOLSET_GATE.source}` +
       (TOOLSET_GATE.readOnly ? ' read-only' : ''));
-    log('expose via: tailscale funnel --bg ' + PORT);
+    log(ACCESS
+      ? `auth: ${ACCESS_MODE} (team ${ACCESS.team}, ${ACCESS.auds.length} aud, ${ACCESS.emails.length || 'any'} email)`
+      : 'expose via: tailscale funnel --bg ' + PORT);
     logStateOwnershipWarnings();
   });
 }
